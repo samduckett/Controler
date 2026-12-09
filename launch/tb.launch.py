@@ -30,7 +30,7 @@ def generate_launch_description():
     controller = Node(
         package="control_rb",
         executable="controller.py",
-        name="controll_tb",
+        name="controll",
         output="screen",
     )
 
