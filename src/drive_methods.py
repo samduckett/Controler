@@ -4,7 +4,7 @@ from enum import Enum, auto
 import numpy as np
 from rclpy.impl.rcutils_logger import RcutilsLogger
 
-from point import Point, wrap
+from src.point import Point, wrap
 
 
 class GoalCheck(Enum):
