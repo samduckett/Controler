@@ -2,7 +2,7 @@ import math
 
 from rclpy.impl.rcutils_logger import RcutilsLogger
 
-from src.point import Point
+from point import Point
 
 
 class PathFollower:

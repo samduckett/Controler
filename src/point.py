@@ -1,7 +1,7 @@
 # --- Main Ros Imports ----------------
 
 # --- tf2 library Imports -------------
-from scipy.spatial.transform import Rotation
+
 
 # --- Numpy Imports -------------------
 import numpy as np
@@ -57,7 +57,9 @@ class Point:
             (Point) current point
         """
         q = pose.orientation
-        yaw = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_euler("xyz")[2]
+        yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        )
         return cls(pose.position.x, pose.position.y, float(yaw))
 
     def with_yaw(self, yaw: float) -> "Point":
