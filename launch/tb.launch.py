@@ -6,12 +6,13 @@ from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-
+import logging
 
 def generate_launch_description():
+    logging.root.setLevel(logging.DEBUG)  #
 
     nav2_parm_path = os.path.join(
-        get_package_share_directory("controler"), "launch", "burger.yaml"
+        get_package_share_directory("control_tb"), "launch", "burger.yaml"
     )
 
     gz_sim = IncludeLaunchDescription(
@@ -27,9 +28,9 @@ def generate_launch_description():
     )
 
     controller = Node(
-        package="control",
+        package="control_rb",
         executable="controller.py",
-        name="controller",
+        name="controll_tb",
         output="screen",
     )
 
