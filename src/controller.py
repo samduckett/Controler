@@ -34,7 +34,7 @@ from motion_profile import S_Curve
 from path_method import PathFollower, PurePursuit, WaypointPlanner
 
 from rclpy.action import ActionServer, CancelResponse
-from control.action import PathAction
+from action import PathAction
 
 import time
 
