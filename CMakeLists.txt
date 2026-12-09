@@ -22,7 +22,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 )
 
 install(DIRECTORY
-  launch src rviz
+  launch src rviz action
   DESTINATION share/${PROJECT_NAME}/
 )
 
