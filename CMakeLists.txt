@@ -28,7 +28,7 @@ install(DIRECTORY
 
 install(PROGRAMS
   # TODO: add more nodes here
-  src/path_generator.py
+  # src/path_generator.py
   src/controller.py
   src/point.py
   src/drive_methods.py
