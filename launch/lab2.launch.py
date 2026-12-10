@@ -17,7 +17,7 @@ def generate_launch_description():
     )
 
     rviz_config_dir = os.path.join(
-        get_package_share_directory("control"), "rviz", "control_pkg.rviz"
+        get_package_share_directory("control_tb"), "rviz", "control_pkg.rviz"
     )
 
     gz_sim = IncludeLaunchDescription(
@@ -49,7 +49,7 @@ def generate_launch_description():
     )
 
     controller = Node(
-        package="control",
+        package="control_tb",
         executable="controller.py",
         name="controller",
         output="screen",

@@ -14,10 +14,12 @@ import threading
 from enum import Enum, auto
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 
 from tf2_ros.buffer import Buffer
@@ -29,9 +31,9 @@ from nav_msgs.msg import Odometry, Path
 from std_msgs.msg import String
 
 from point import Point
-from drive_methods import Drive, DriveConfig
+from drive_methods import Drive, DriveConfig, GoToCmd
 from motion_profile import S_Curve
-from path_method import PathFollower, PurePursuit, WaypointPlanner
+from path_method import PathFollower, WaypointPlanner
 
 from rclpy.action import ActionServer, CancelResponse
 from control_tb.action import PathAction
@@ -66,13 +68,14 @@ class Controller(Node):
     # --- Class vars ----------------------------------------------------------
     def _init_vars(self):
         self.pose: Point | None = None
-        self._final: Point | None = None
         self._start: Point | None = None
 
         self._state = State.IDLE
         self._last_state = State.IDLE
 
         self._lock = threading.RLock()
+
+        self._active_goal = None
 
     def _init_parms(self):
         parms = self.declare_parameter
@@ -110,6 +113,11 @@ class Controller(Node):
                 K_ALPHA=parms("K_ALPHA", default_conf.K_ALPHA)
                 .get_parameter_value()
                 .double_value,
+                MAX_CORNER_ACCEL=parms(
+                    "MAX_CORNER_ACCEL", default_conf.MAX_CORNER_ACCEL
+                )
+                .get_parameter_value()
+                .double_value,
                 DEST_THRESHOLD=parms("DEST_THRESHOLD", default_conf.DEST_THRESHOLD)
                 .get_parameter_value()
                 .double_value,
@@ -141,10 +149,19 @@ class Controller(Node):
                 .double_value,
             ),
             logger=self.get_logger(),
+            movement_type=GoToCmd.REVERSE_P_DRIVE,
         )
 
-        self.lin_profile = S_Curve(self._MAX_LIN_SPEED, max_accel=0.8, max_jerk=3.5)
-        self.ang_profile = S_Curve(self._MAX_ANG_SPEED, max_accel=6.0, max_jerk=30.0)
+        self.lin_profile = S_Curve(
+            self._MAX_LIN_SPEED,
+            max_accel=parms("LIN_ACCEL", 1.0).value,
+            max_jerk=parms("LIN_JERK", 8.0).value,
+        )
+        self.ang_profile = S_Curve(
+            self._MAX_ANG_SPEED,
+            max_accel=parms("ANG_ACCEL", 12.0).value,
+            max_jerk=parms("ANG_JERK", 100.0).value,
+        )
 
     def _init_ros(self):
         self._cb_group = ReentrantCallbackGroup()
@@ -172,6 +189,7 @@ class Controller(Node):
         # --- Publishers ---
         self._pub_cmd_vel = self.create_publisher(TwistStamped, "/cmd_vel", 10)
         self._pub_state = self.create_publisher(String, "/controller/state", 10)
+        self._pub_path = self.create_publisher(Path, "/nav_path/display_path", 10)
 
         # --- Actoins ---
         self._action_server = ActionServer(
@@ -180,10 +198,12 @@ class Controller(Node):
             "pathaction",
             self.execute_cb,
             cancel_callback=lambda x: CancelResponse.ACCEPT,
+            callback_group=self._cb_group,
         )
         # --- TF ---
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, self)
+        self.follow_method.set_tf_buffer(self._tf_buffer)
 
         # --- Timer ---
         self._timer = self.create_timer(
@@ -214,29 +234,15 @@ class Controller(Node):
         # updaets the current odom point
         self.pose = Point.from_pose(msg.pose.pose)
 
-    def _to_odom(self, pose: PoseStamped) -> Point | None:
-        if pose.header.frame_id == "odom":
-            return Point.from_pose(pose.pose)
-
-        pose.header.stamp = Time().to_msg()
-        try:
-            out = self._tf_buffer.transform(pose, "odom", Duration(seconds=1))
-        except Exception as e:
-            self.get_logger().error(f"Could not transform pose to odom: {e}")
-            return None
-
-        return Point.from_pose(out.pose)  # type: ignore
-
-    def _start_path(self, pts: list[Point]) -> None:
+    def _start_path(self, poses: list[PoseStamped], goal_handle=None) -> bool:
         with self._lock:
-            self.follow_method.set_path(pts)
+            if not self.follow_method.set_path(poses):
+                return False
+            self._active_goal = goal_handle
             self.drive.reset()
-            self._final = pts[-1]
             self._start = self.pose
-            if self.follow_method.has_path():
-                self.set_state(State.SET_POINT)
-            else:
-                self._reset()
+            self.set_state(State.SET_POINT)
+        return True
 
     def _handle_path_cb(self, path: Path) -> None:
         """
@@ -247,19 +253,8 @@ class Controller(Node):
         """
         self.get_logger().info("path received")
 
-        pts = []
-        for pose in path.poses:
-            pt = self._to_odom(pose)
-            if pt is None:
-                self.get_logger().error("Dropping path: transform failed")
-                return
-            pts.append(pt)
-
-        if len(pts) < 1 or pts is None:
-            self.get_logger().error("Dropping path: no start and end")
-            return
-
-        self._start_path(pts)
+        if not self._start_path(list(path.poses)):
+            self.get_logger().error("Dropping path")
 
     def _go_to_cb(self, msg: PoseStamped) -> None:
         """
@@ -268,50 +263,38 @@ class Controller(Node):
         Args:
             msg (PoseStamped): The target or "goal" pose.
         """
-        pt = self._to_odom(msg)
-        if pt is not None:
-            self._start_path([pt])
+        self._start_path([msg])
 
     def execute_cb(self, goal_handle):
 
         self.get_logger().info("following path...")
 
         result = PathAction.Result()
-        request = goal_handle.request
+        result.done = False
 
-        def exit():
+        if not self._start_path(list(goal_handle.request.poses), goal_handle):
+            self.get_logger().error("Dropping path")
             goal_handle.abort()
-            result.done = False
             return result
-
-        # add path part
-        pts = []
-        for pose in request.poses:
-            pt = self._to_odom(pose)
-
-            if pt is None:
-                self.get_logger().error("Dropping path: transform failed")
-                return exit()
-
-            pts.append(pt)
-
-        if len(pts) < 1 or pts is None:
-            self.get_logger().error("Dropping path: no start and end")
-            return exit()
-
-        self._start_path(pts)
 
         # feedback
         feedback = PathAction.Feedback()
-        while self._state is not State.IDLE:
+        while self._state is not State.IDLE and self._active_goal is goal_handle:
             if goal_handle.is_cancel_requested:
-                # self._reset()
+                with self._lock:
+                    # don't stop a newer path that has already taken over
+                    if self._active_goal is goal_handle:
+                        self._reset()
                 goal_handle.canceled()
                 return result
 
             feedback.percent_done = self.follow_method.get_progress()
             goal_handle.publish_feedback(feedback)
             time.sleep(0.25)
+
+        if self._active_goal is not goal_handle:
+            goal_handle.abort()
+            return result
 
         feedback.percent_done = 100.0
         goal_handle.publish_feedback(feedback)
@@ -333,6 +316,7 @@ class Controller(Node):
         #     f"lin speed: {(linear_speed)} angular_speed: {(angular_speed)}"
         # )
         self.drive.update_curent_speed(linear_speed)
+
         # --- create message ----------
         msg = TwistStamped()
 
@@ -361,7 +345,6 @@ class Controller(Node):
         with self._lock:
             self.follow_method.clear()
             self.drive.reset()
-            self._final = None
             self._start = None
             self.lin_profile.reset()
             self.ang_profile.reset()
@@ -409,6 +392,20 @@ class Controller(Node):
                 case State.GO_TO_POINT:
                     self._movement_tick()
 
+    def _publish_path(self, points: list[Point]) -> None:
+        """shows the corrected path in rviz, points are in the odom frame"""
+        msg = Path()
+        msg.header.frame_id = "odom"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        for point in points:
+            pose = PoseStamped()
+            pose.header = msg.header
+            pose.pose.position.x = point.x
+            pose.pose.position.y = point.y
+            pose.pose.orientation.w = 1.0
+            msg.poses.append(pose)
+        self._pub_path.publish(msg)
+
     def _movement_tick(self) -> None:
         """
         ticks the movement
@@ -425,19 +422,29 @@ class Controller(Node):
             pose: Point = self.pose
 
         target = self.follow_method.next_pose(pose)
+
+        moved = self.follow_method.take_moved_path()
+        if moved:
+            self._publish_path(moved)
+
         if target is None:
             self._reset()
             return
 
-        if self._final is not None and self._start is not None:
-            self.drive.start(pose, self._start, self._final)
-        else:
-            self.get_logger().error("No final pose set or no fileal pose")
+        final = self.follow_method.final
+        if final is None:
+            self._reset()
             return
 
-        if self._final.is_close(
-            self.pose, pos_threshold=self._GOAL_END_DIST, yaw_threshold=-1
-        ):
+        if self._start is None:
+            self._start = pose
+
+        if self.drive.done():
+            self.drive.start(pose, self._start, final)
+        else:
+            self.drive.set_end(final)
+
+        if final.is_close(pose, pos_threshold=self._GOAL_END_DIST, yaw_threshold=-1):
             self._reset()
             return
 
@@ -451,7 +458,7 @@ class Controller(Node):
 
 # === Main ====================================================================
 def main(args=None):
-    rclpy.init(args=args)
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
 
     # add node, should also be looking at executors...
     # TODO: what is executors
@@ -463,14 +470,15 @@ def main(args=None):
         # spin the executor
         executor.spin()
 
-    except KeyboardInterrupt:  # when 'ctrl + C' is pressed
-        node.get_logger().info("User stopped: shutting down")
+    except (KeyboardInterrupt, ExternalShutdownException):  # when 'ctrl + C' is pressed
+        pass
     finally:
         # shutdown() and destroy_node() when the code is exited w/ ctl + c
-        node.stop_cmd()
+        if rclpy.ok():
+            node._reset()
 
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

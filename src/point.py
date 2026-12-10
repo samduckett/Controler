@@ -193,3 +193,10 @@ class Point:
             self.distance_to(other) <= pos_threshold
             and abs(self.yaw_error_to(other)) <= yaw_threshold
         )
+
+    def transform_by(self, frame: "Point") -> "Point":
+        return Point(
+            frame.x + math.cos(frame.yaw) * self.x - math.sin(frame.yaw) * self.y,
+            frame.y + math.sin(frame.yaw) * self.x + math.cos(frame.yaw) * self.y,
+            wrap(self.yaw + frame.yaw),
+        )

@@ -25,6 +25,7 @@ class GoToCmd(Enum):
     TURN_ICC = auto()
     P_DRIVE = auto()
     TURN_P_DRIVE = auto()
+    REVERSE_P_DRIVE = auto()
 
 
 @dataclass
@@ -36,6 +37,8 @@ class DriveConfig:
     ACC_SIZE: float = 0.1
     K_RHO: float = 0.5
     K_ALPHA: float = 2.0
+    
+    MAX_CORNER_ACCEL: float = 0.18
 
     DEST_THRESHOLD: float = 0.03
     PAST_THRESHOLD: float = -0.05
@@ -105,6 +108,7 @@ class Drive:
 
         # --- Points ------------------
         self._final = Point()
+        self._end = Point()
         self.target = Point()
 
         self._step_idx: int = 0
@@ -116,6 +120,8 @@ class Drive:
         self.set_movement(movement_type)
 
         self._start_speed = 0
+
+        self._reversing = False
 
     # --- Movement Checker ----------------------------------------------------
     def _init_checker(self):
@@ -143,7 +149,9 @@ class Drive:
                 self.target, self.config.DEST_THRESHOLD, self.config.TURN_THRESHOLD
             ),
             GoalCheck.PASS_X: lambda point: (
-                point.forward_distance_to(self.target) <= self.config.PAST_THRESHOLD
+                (-1.0 if self._reversing else 1.0)
+                * point.forward_distance_to(self.target)
+                <= self.config.PAST_THRESHOLD
             ),
         }
 
@@ -153,6 +161,13 @@ class Drive:
             self.target = Point(
                 self._final.x, self._final.y, pose.heading_to(self._final)
             )
+
+        def _aim_at_goal_flip(pose: Point) -> None:
+            heading = pose.heading_to(self._final)
+            self._update_direction(wrap(heading - pose.yaw))
+            if self._reversing:
+                heading = wrap(heading + np.pi)
+            self.target = Point(self._final.x, self._final.y, heading)
 
         def _set_goal_xy(pose: Point) -> None:
             self.target = Point(self._final.x, self._final.y, self.target.yaw)
@@ -197,6 +212,14 @@ class Drive:
                     _set_goal_pose,
                 ),
             ],
+            GoToCmd.REVERSE_P_DRIVE: [
+                (self.smooth_turn, GoalCheck.AT_WIDE_ROTATION, _aim_at_goal_flip),
+                (
+                    lambda point: self.p_drive(point, reverse=True),
+                    GoalCheck.AT_DISTANCE,
+                    _set_goal_pose,
+                ),
+            ],
             GoToCmd.TURN_P_DRIVE: [
                 (self.smooth_turn, GoalCheck.AT_WIDE_ROTATION, _aim_at_goal),
                 (
@@ -207,7 +230,15 @@ class Drive:
             ],
         }
 
+    def _update_direction(self, heading_err: float) -> None:
+        if abs(heading_err) > np.radians(110):
+            self._reversing = True
+        elif abs(heading_err) < np.radians(70):
+            self._reversing = False
+
     def set_movement(self, movement: GoToCmd) -> None:
+        if movement != GoToCmd.REVERSE_P_DRIVE:
+            self._reversing = False
         self.movement = movement
         self._steps = self.GO_TO_CMD[movement]
 
@@ -218,11 +249,15 @@ class Drive:
     def start(self, pose: Point, start: Point, final: Point) -> None:
         self._start = start
         self._final = final
+        self._end = final
 
         self.target = pose
         self._step_idx = 0
         self._done = False
         self._steps[0][2](pose)
+
+    def set_end(self, end: Point) -> None:
+        self._end = end
 
     def reset(self) -> None:
         self._done = True
@@ -298,7 +333,7 @@ class Drive:
         """ """
         pose = curr_pose
         start = self._start
-        end = self._final
+        end = self._end
 
         low_speed = self.config.MIN_LIN_SPEED
         max_speed = self.config.MAX_LIN_SPEED
@@ -316,7 +351,7 @@ class Drive:
                 limit,
             )
 
-        if pose.is_close(self._final, self.config.ACC_SIZE, -1):
+        if pose.is_close(end, self.config.ACC_SIZE, -1):
             limit = min(
                 low_speed
                 + (max_speed - low_speed)
@@ -427,7 +462,7 @@ class Drive:
 
         return (lin, curve * lin)
 
-    def p_drive(self, pose: Point) -> tuple[float, float]:
+    def p_drive(self, pose: Point, reverse=False) -> tuple[float, float]:
         """
         **NOT BLOCKING**, Drives the robot using the Proportional (P) control method.
         Reads:
@@ -440,6 +475,12 @@ class Drive:
         # find err between current yaw and direction to target
         alpha = wrap(pose.heading_to(target) - pose.yaw)
 
+        if reverse:
+            self._update_direction(alpha)
+        backwards = reverse and self._reversing
+        if backwards:
+            alpha = wrap(alpha - np.pi)
+
         if abs(alpha) > self.config.TURN_WIDE_THRESHOLD:
             speed = min(
                 self.config.MAX_ANG_SPEED,
@@ -449,6 +490,8 @@ class Drive:
 
         # linear speed from distance to target, slowing near the goal
         lin = self.config.MAX_LIN_SPEED * max(0.0, float(np.cos(alpha)))
+        if backwards:
+            lin = -lin
 
         # calc angular speed based on the angle error
         ang = float(
@@ -458,5 +501,9 @@ class Drive:
                 self.config.MAX_ANG_SPEED,
             )
         )
+
+        if abs(ang) > 1e-6:
+            limit = self.config.MAX_CORNER_ACCEL / abs(ang)
+            lin = float(np.clip(lin, -limit, limit))
 
         return (lin, ang)

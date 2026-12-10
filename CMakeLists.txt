@@ -30,6 +30,10 @@ install(PROGRAMS
   # TODO: add more nodes here
   src/path_generator.py
   src/controller.py
+  src/point.py
+  src/drive_methods.py
+  src/motion_profile.py
+  src/path_method.py
   DESTINATION lib/control_tb
 )
 

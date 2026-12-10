@@ -8,6 +8,7 @@ from launch.substitutions import LaunchConfiguration
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 import logging
 
+
 def generate_launch_description():
     logging.root.setLevel(logging.DEBUG)  #
 
@@ -30,8 +31,14 @@ def generate_launch_description():
     controller = Node(
         package="control_tb",
         executable="controller.py",
-        name="controll",
+        name="controller",
         output="screen",
+        parameters=[
+            os.path.join(
+                get_package_share_directory("control_tb"), "launch", "controller.yaml"
+            ),
+            {"use_sim_time": False},
+        ],
     )
 
     return LaunchDescription(
