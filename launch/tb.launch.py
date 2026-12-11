@@ -10,7 +10,7 @@ import logging
 
 
 def generate_launch_description():
-    logging.root.setLevel(logging.DEBUG)  #
+    # logging.root.setLevel(logging.DEBUG)  #
 
     nav2_parm_path = os.path.join(
         get_package_share_directory("control_tb"), "launch", "burger.yaml"
