@@ -26,6 +26,8 @@ class GoToCmd(Enum):
     P_DRIVE = auto()
     TURN_P_DRIVE = auto()
     REVERSE_P_DRIVE = auto()
+    TURN_P_DRIVE2 = auto()
+    REVERSE_P_DRIVE2 = auto()
 
 
 @dataclass
@@ -48,6 +50,10 @@ class DriveConfig:
 
     SMOOTH_TURN_KP: float = 1
     SMOOTH_TURN_FEEDFORWARD: float = 0.5
+
+
+    KP_TURN: float = 8.0
+    KP_HEADING: float = 3.0
 
     def __str__(self):
         return (
@@ -120,6 +126,7 @@ class Drive:
         self.set_movement(movement_type)
 
         self._start_speed = 0
+        self._start = Point()
 
         self._reversing = False
 
@@ -227,6 +234,14 @@ class Drive:
                     GoalCheck.AT_DISTANCE,
                     _set_goal_pose,
                 ),
+            ],
+            GoToCmd.TURN_P_DRIVE2: [
+                (self.smooth_turn, GoalCheck.AT_WIDE_ROTATION, _aim_at_goal),
+                (self.p_drive_2, GoalCheck.AT_DISTANCE, _set_goal_pose),
+            ],
+            GoToCmd.REVERSE_P_DRIVE2: [
+                (self.smooth_turn, GoalCheck.AT_WIDE_ROTATION, _aim_at_goal_flip),
+                (lambda point: self.p_drive_2(point, revers=True), GoalCheck.AT_DISTANCE, _set_goal_pose),
             ],
         }
 
@@ -505,5 +520,27 @@ class Drive:
         if abs(ang) > 1e-6:
             limit = self.config.MAX_CORNER_ACCEL / abs(ang)
             lin = float(np.clip(lin, -limit, limit))
+
+        return (lin, ang)
+
+    def p_drive_2(self, pose: Point, revers=False) -> tuple[float, float]:
+        """
+        **NOT BLOCKING**, P line following from self.start to self.target.
+        """
+        
+        start, target = self._start, self.target
+        rev = self._reversing and revers
+
+        line_yaw = start.heading_to(target)
+        dx, dy = pose.x - start.x, pose.y - start.y
+        cte = -np.sin(line_yaw) * dx + np.cos(line_yaw) * dy   # + = left of line
+
+        heading_err = wrap(line_yaw - pose.yaw)
+        if rev:
+            heading_err = wrap(heading_err - np.pi)
+
+        lin = -self.config.MAX_LIN_SPEED if rev else self.config.MAX_LIN_SPEED
+        ang = -self.config.KP_TURN * cte + self.config.KP_HEADING * heading_err
+        ang = float(np.clip(ang, -self.config.MAX_ANG_SPEED, self.config.MAX_ANG_SPEED))
 
         return (lin, ang)
